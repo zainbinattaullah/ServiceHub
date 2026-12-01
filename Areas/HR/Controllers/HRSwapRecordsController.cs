@@ -2,6 +2,7 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using ServiceHub.Areas.HR.Models;
 using ServiceHub.Data;
 using System.Reflection.PortableExecutable;
 
@@ -12,28 +13,48 @@ namespace ServiceHub.Areas.HR.Controllers
     public class HRSwapRecordsController : Controller
     {
         private readonly ServiceHubContext _dbcontext;
-        public HRSwapRecordsController(ServiceHubContext context)
+        private readonly ILogger<HRSwapRecordsController> _logger;
+        public HRSwapRecordsController(ServiceHubContext context, ILogger<HRSwapRecordsController> logger)
         {
             _dbcontext = context;
+            _logger = logger;
         }
         public IActionResult Index()
         {
             return View();
         }
+
+        /// <summary>
+        /// Machine filter options. One entry per machine (value = Id): several terminals can
+        /// share one IP on different ports, so filtering by IP mixed their records together.
+        /// </summary>
         [HttpGet]
         public async Task<IActionResult> GetMachineIPs()
         {
-            var machineIPs = await _dbcontext.AttendenceMachines
+            var machines = await _dbcontext.AttendenceMachines
                 .Where(m => m.IsActive == true)
-                .Select(m => m.IpAddress)
-                .Distinct()
+                .OrderBy(m => m.IpAddress).ThenBy(m => m.Port)
+                .Select(m => new { value = m.Id.ToString(), text = m.IpAddress + ":" + m.Port + (m.Name != null && m.Name != "" ? " — " + m.Name : "") })
                 .ToListAsync();
-            return Json(machineIPs);
+            _logger.LogInformation("HRSwapRecords.GetMachineIPs returned {Count} machine(s).", machines.Count);
+            return Json(machines);
+        }
+
+        /// <summary>Filters by machine Id when given; the legacy IP filter covers every terminal on that IP.</summary>
+        private IQueryable<HRSwapRecord> ApplyMachineFilter(IQueryable<HRSwapRecord> query, int? machineId, string? ipAddress)
+        {
+            if (machineId is > 0)
+                return query.Where(m => m.MachineId == machineId);
+            if (!string.IsNullOrEmpty(ipAddress))
+                return query.Where(m => m.Machine_IP == ipAddress);
+            return query;
         }
 
         [HttpPost]
-        public async Task<IActionResult> GetAttendanceRecords(string ipAddress = null, string startDate = null, string endDate = null)
+        public async Task<IActionResult> GetAttendanceRecords(string ipAddress = null, string startDate = null, string endDate = null, int? machineId = null)
         {
+            _logger.LogInformation("HRSwapRecords.GetAttendanceRecords machineId={MachineId} ip={IP} from={Start} to={End}",
+                machineId, ipAddress, startDate, endDate);
             var request = HttpContext.Request.Form;
             var draw = request["draw"].FirstOrDefault();
             var start = request["start"].FirstOrDefault();
@@ -48,8 +69,7 @@ namespace ServiceHub.Areas.HR.Controllers
             var query = _dbcontext.HR_Swap_Record.AsNoTracking().AsQueryable();
 
             // Apply filters
-            if (!string.IsNullOrEmpty(ipAddress))
-                query = query.Where(m => m.Machine_IP == ipAddress);
+            query = ApplyMachineFilter(query, machineId, ipAddress);
 
             if (DateTime.TryParse(startDate, out var startDt))
                 query = query.Where(m => m.Swap_Time >= startDt);
@@ -115,12 +135,13 @@ namespace ServiceHub.Areas.HR.Controllers
             });
         }
         [HttpGet]
-        public async Task<IActionResult> ExportAttendanceRecords(string ipAddress = null, string startDate = null, string endDate = null, CancellationToken cancellationToken = default)
+        public async Task<IActionResult> ExportAttendanceRecords(string ipAddress = null, string startDate = null, string endDate = null, int? machineId = null, CancellationToken cancellationToken = default)
         {
+            _logger.LogInformation("HRSwapRecords.Export by {User}: machineId={MachineId} ip={IP} from={Start} to={End}",
+                User.Identity?.Name, machineId, ipAddress, startDate, endDate);
             var query = _dbcontext.HR_Swap_Record.AsQueryable();
 
-            if (!string.IsNullOrEmpty(ipAddress))
-                query = query.Where(m => m.Machine_IP == ipAddress);
+            query = ApplyMachineFilter(query, machineId, ipAddress);
 
             if (DateTime.TryParse(startDate, out var startDt))
                 query = query.Where(m => m.Swap_Time >= startDt);

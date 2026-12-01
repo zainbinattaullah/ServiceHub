@@ -211,7 +211,29 @@
                     <option value="">All Departments</option>
                     @foreach (var dept in Model.Departments)
                     {
-                        <option value="@dept">@dept</option>
+                        <option value="@dept.Id">@dept.Name</option>
+                    }
+                </select>
+            </div>
+
+            <div class="fg">
+                <label for="fArea">Area</label>
+                <select id="fArea">
+                    <option value="">All Areas</option>
+                    @foreach (var area in Model.Areas)
+                    {
+                        <option value="@area.Id">@area.Name</option>
+                    }
+                </select>
+            </div>
+
+            <div class="fg">
+                <label for="fRegion">Region</label>
+                <select id="fRegion">
+                    <option value="">All Regions</option>
+                    @foreach (var region in Model.Regions)
+                    {
+                        <option value="@region.Id">@region.Name</option>
                     }
                 </select>
             </div>
@@ -259,6 +281,8 @@
                         <th>Employee Name</th>
                         <th>Department</th>
                         <th>Location</th>
+                        <th>Area</th>
+                        <th>Region</th>
                         <th>Date</th>
                         <th>Check-In</th>
                         <th>Check-Out</th>
@@ -293,6 +317,8 @@
                         <th>Employee Name</th>
                         <th>Department</th>
                         <th>Location</th>
+                        <th>Area</th>
+                        <th>Region</th>
                         <th>Month</th>
                         <th>Total Days</th>
                         <th>Present</th>
@@ -328,6 +354,8 @@
                         <th>Employee Name</th>
                         <th>Department</th>
                         <th>Location</th>
+                        <th>Area</th>
+                        <th>Region</th>
                         <th>Absent Date</th>
                         <th>Day</th>
                     </tr>
@@ -350,7 +378,7 @@ $(function () {
     }
 
     // Initialize Select2 on filter dropdowns
-    $('#fDept, #fLocation').select2({
+    $('#fDept, #fArea, #fRegion, #fLocation').select2({
         width: '100%',
         minimumResultsForSearch: 5
     });
@@ -407,7 +435,9 @@ $(function () {
         d.dateTo       = $('#dateTo').val();
         d.employeeId   = $('#fEmployee').val();
         d.employeeName = $('#fEmpName').val();
-        d.department   = $('#fDept').val();
+        d.departmentId = $('#fDept').val();
+        d.areaId       = $('#fArea').val();
+        d.regionId     = $('#fRegion').val();
         d.location     = $('#fLocation').val();
         return d;
     }
@@ -419,7 +449,9 @@ $(function () {
             + '&dateTo='       + encodeURIComponent($('#dateTo').val())
             + '&employeeId='   + encodeURIComponent($('#fEmployee').val())
             + '&employeeName=' + encodeURIComponent($('#fEmpName').val())
-            + '&department='   + encodeURIComponent($('#fDept').val())
+            + '&departmentId=' + encodeURIComponent($('#fDept').val())
+            + '&areaId='       + encodeURIComponent($('#fArea').val())
+            + '&regionId='     + encodeURIComponent($('#fRegion').val())
             + '&location='     + encodeURIComponent($('#fLocation').val());
     }
 
@@ -440,6 +472,8 @@ $(function () {
             { data: 'employeeName',    defaultContent: '' },
             { data: 'department',      defaultContent: 'N/A' },
             { data: 'location',        defaultContent: 'N/A' },
+            { data: 'area',            defaultContent: 'N/A' },
+            { data: 'region',          defaultContent: 'N/A' },
             { data: 'dateLabel',       defaultContent: '' },
             { data: 'checkInLabel',    defaultContent: 'Absent' },
             { data: 'checkOutLabel',   defaultContent: '—' },
@@ -468,7 +502,7 @@ $(function () {
         ],
         pageLength : 25,
         lengthMenu : [[10, 25, 50, 100, 200], [10, 25, 50, 100, 200]],
-        order      : [[4, 'asc'], [0, 'asc']],
+        order      : [[6, 'asc'], [0, 'asc']],
         dom: '<"row"<"col-sm-4"l><"col-sm-8"f>>'
            + '<"row"<"col-sm-12"tr>>'
            + '<"row"<"col-sm-5"i><"col-sm-7"p>>',
@@ -496,6 +530,8 @@ $(function () {
             { data: 'employeeName',      defaultContent: '' },
             { data: 'department',        defaultContent: 'N/A' },
             { data: 'location',          defaultContent: 'N/A' },
+            { data: 'area',              defaultContent: 'N/A' },
+            { data: 'region',            defaultContent: 'N/A' },
             { data: 'monthLabel',        defaultContent: '' },
             { data: 'totalDays',         defaultContent: '0', className: 'text-center' },
             { data: 'presentDays',       defaultContent: '0', className: 'text-center' },
@@ -560,12 +596,14 @@ $(function () {
             { data: 'employeeName', defaultContent: '' },
             { data: 'department',   defaultContent: 'N/A' },
             { data: 'location',     defaultContent: 'N/A' },
+            { data: 'area',         defaultContent: 'N/A' },
+            { data: 'region',       defaultContent: 'N/A' },
             { data: 'dateLabel',    defaultContent: '' },
             { data: 'dayName',      defaultContent: '' }
         ],
         pageLength : 25,
         lengthMenu : [[10, 25, 50, 100, 200], [10, 25, 50, 100, 200]],
-        order      : [[4, 'asc'], [0, 'asc']],
+        order      : [[6, 'asc'], [0, 'asc']],
         dom: '<"row"<"col-sm-4"l><"col-sm-8"f>>'
            + '<"row"<"col-sm-12"tr>>'
            + '<"row"<"col-sm-5"i><"col-sm-7"p>>',
@@ -586,7 +624,7 @@ $(function () {
 
     $('#btnApply').on('click', reloadActive);
 
-    $('#dateFrom, #dateTo, #fEmployee, #fDept, #fLocation')
+    $('#dateFrom, #dateTo, #fEmployee, #fEmpName')
         .on('keypress', function (e) { if (e.which === 13) reloadActive(); });
 
     $('#btnClear').on('click', function () {
@@ -597,6 +635,8 @@ $(function () {
         $('#fEmployee').val('');
         $('#fEmpName').val('');
         $('#fDept').val('').trigger('change');
+        $('#fArea').val('').trigger('change');
+        $('#fRegion').val('').trigger('change');
         $('#fLocation').val('').trigger('change');
         reloadActive();
     });

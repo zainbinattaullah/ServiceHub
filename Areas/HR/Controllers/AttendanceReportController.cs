@@ -29,7 +29,9 @@ namespace ServiceHub.Areas.HR.Controllers
             var vm = new AttendanceReportPageViewModel
             {
                 Departments = await GetDepartmentsAsync(),
-                Locations = await GetLocationsAsync()
+                Locations   = await GetLocationsAsync(),
+                Areas       = await GetAreasAsync(),
+                Regions     = await GetRegionsAsync()
             };
             return View(vm);
         }
@@ -71,9 +73,9 @@ namespace ServiceHub.Areas.HR.Controllers
         //  GET  /HR/AttendanceReport/ExportExcel
         // ---------------------------------------------------------------
         [HttpGet]
-        public async Task<IActionResult> ExportExcel(string reportType, string dateFrom, string dateTo,string employeeId, string employeeName, string department, string location,string month, string year)
+        public async Task<IActionResult> ExportExcel(string reportType, string dateFrom, string dateTo,string employeeId, string employeeName, string departmentId, string areaId, string regionId, string location,string month, string year)
         {
-            var filter = BuildFilterFromQS(reportType, dateFrom, dateTo, employeeId, employeeName, department, location, month, year);
+            var filter = BuildFilterFromQS(reportType, dateFrom, dateTo, employeeId, employeeName, departmentId, areaId, regionId, location, month, year);
 
             using var wb = new XLWorkbook();
             if (filter.ReportType == "Monthly")
@@ -101,9 +103,9 @@ namespace ServiceHub.Areas.HR.Controllers
         //  GET  /HR/AttendanceReport/ExportPdf
         // ---------------------------------------------------------------
         [HttpGet]
-        public async Task<IActionResult> ExportPdf(string reportType, string dateFrom, string dateTo,string employeeId, string employeeName, string department, string location, string month, string year)
+        public async Task<IActionResult> ExportPdf(string reportType, string dateFrom, string dateTo,string employeeId, string employeeName, string departmentId, string areaId, string regionId, string location,string month, string year)
         {
-            var filter = BuildFilterFromQS(reportType, dateFrom, dateTo,employeeId, employeeName, department, location, month, year);
+            var filter = BuildFilterFromQS(reportType, dateFrom, dateTo, employeeId, employeeName, departmentId, areaId, regionId, location, month, year);
 
             using var ms = new MemoryStream();
             var doc = new Document(PageSize.A4.Rotate(), 15f, 15f, 25f, 25f);
@@ -135,6 +137,111 @@ namespace ServiceHub.Areas.HR.Controllers
         //  CORE DATA BUILDERS
         // ===============================================================
 
+        // ===============================================================
+        //  FILTER RESOLUTION HELPERS
+        //
+        //  Area and Region describe WHERE a punch happened: they hang off the
+        //  machine's Store (HR_Swap_Record -> AttendanceMachines -> Stores ->
+        //  Areas/Regions). Both are therefore resolved to a set of MachineIds
+        //  first and pushed into SQL as `MachineId IN (...)`, so the query
+        //  narrows before rows are materialised.
+        //
+        //  Department describes WHO punched: the only link in the schema is
+        //  EmployeeEnrollment.DepartmentId. It is resolved to a set of
+        //  employee codes and pushed in as `Emp_No IN (...)`.
+        // ===============================================================
+
+        /// <summary>
+        /// Machine Ids belonging to the selected Area/Region, or null when
+        /// neither filter is set (meaning "no machine restriction").
+        /// Deliberately ignores IsActive so historical punches remain filterable.
+        /// </summary>
+        private async Task<List<int>> ResolveMachineIdsAsync(AttendanceReportFilter filter)
+        {
+            if (!filter.AreaId.HasValue && !filter.RegionId.HasValue) return null;
+
+            var storeQuery = _db.Stores.AsNoTracking().Where(s => true);
+
+            if (filter.AreaId.HasValue)
+                storeQuery = storeQuery.Where(s => s.AreaId == filter.AreaId.Value);
+
+            if (filter.RegionId.HasValue)
+                storeQuery = storeQuery.Where(s => s.RegionId == filter.RegionId.Value);
+
+            var storeIds = await storeQuery.Select(s => s.Id).ToListAsync();
+            if (storeIds.Count == 0) return new List<int>();
+
+            return await _db.AttendenceMachines.AsNoTracking()
+                .Where(m => m.StoreId.HasValue && storeIds.Contains(m.StoreId.Value))
+                .Select(m => m.Id)
+                .ToListAsync();
+        }
+
+        /// <summary>
+        /// Employee codes enrolled in the selected Department, or null when the
+        /// filter is not set. An employee qualifies if ANY enrollment row
+        /// carries that DepartmentId.
+        /// </summary>
+        private async Task<List<string>> ResolveEmployeeCodesAsync(int? departmentId)
+        {
+            if (!departmentId.HasValue) return null;
+
+            return await _db.EmployeeEnrollments.AsNoTracking()
+                .Where(e => e.DepartmentId == departmentId.Value && e.EmployeeCode != null)
+                .Select(e => e.EmployeeCode)
+                .Distinct()
+                .ToListAsync();
+        }
+
+        /// <summary>Machine id -> (Area, Region). Left joins, so machines with no
+        /// store or no geography still map to (null, null).</summary>
+        private async Task<Dictionary<int, (string Area, string Region)>> GetMachineGeographyAsync()
+        {
+            var rows = await (
+                from m in _db.AttendenceMachines.AsNoTracking()
+                join s in _db.Stores.AsNoTracking() on m.StoreId equals (int?)s.Id into sj
+                from s in sj.DefaultIfEmpty()
+                join a in _db.Areas.AsNoTracking() on s.AreaId equals (int?)a.Id into aj
+                from a in aj.DefaultIfEmpty()
+                join r in _db.Regions.AsNoTracking() on s.RegionId equals (int?)r.Id into rj
+                from r in rj.DefaultIfEmpty()
+                select new { m.Id, Area = a != null ? a.Name : null, Region = r != null ? r.Name : null })
+                .ToListAsync();
+
+            return rows
+                .GroupBy(x => x.Id)
+                .ToDictionary(g => g.Key, g => (g.First().Area, g.First().Region));
+        }
+
+        /// <summary>
+        /// Employee code -> department name, resolved as the most recent
+        /// non-null assignment. EmployeeEnrollment holds one row per enrollment
+        /// attempt per machine, so an employee can have several; ordering by
+        /// CreatedAt descending and keeping the first hit gives one
+        /// unambiguous department that the filter and the column both agree on.
+        /// </summary>
+        private async Task<Dictionary<string, string>> GetEmployeeDepartmentMapAsync()
+        {
+            var deptNames = await _db.Departments.AsNoTracking()
+                .ToDictionaryAsync(d => d.Id, d => d.Name);
+
+            var rows = await _db.EmployeeEnrollments.AsNoTracking()
+                .Where(e => e.DepartmentId.HasValue && e.EmployeeCode != null)
+                .OrderByDescending(e => e.CreatedAt)
+                .Select(e => new { e.EmployeeCode, e.DepartmentId })
+                .ToListAsync();
+
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var r in rows)
+            {
+                if (r.EmployeeCode == null) continue;
+                if (map.ContainsKey(r.EmployeeCode)) continue;
+                if (deptNames.TryGetValue(r.DepartmentId!.Value, out var name))
+                    map[r.EmployeeCode] = name;
+            }
+            return map;
+        }
+
         /// <summary>
         /// Detailed attendance report.
         /// Per employee per date: min punch = Check-In, max punch = Check-Out.
@@ -145,6 +252,12 @@ namespace ServiceHub.Areas.HR.Controllers
         private async Task<List<AttendanceReportViewModel>> BuildDetailReportAsync(
             AttendanceReportFilter filter)
         {
+            var machineIds  = await ResolveMachineIdsAsync(filter);
+            var employeeCodes = await ResolveEmployeeCodesAsync(filter.DepartmentId);
+
+            var geography   = await GetMachineGeographyAsync();
+            var departments = await GetEmployeeDepartmentMapAsync();
+
             // --- Base query ---
             var query = _db.HR_Swap_Record.Join(_db.AttendenceMachines,
                     s => s.MachineId,
@@ -156,9 +269,16 @@ namespace ServiceHub.Areas.HR.Controllers
                         SwapTime = s.Swap_Time ?? DateTime.MinValue,
                         Date = s.Swap_Time.HasValue ? s.Swap_Time.Value.Date : DateTime.MinValue,
                         Location = m.Location,   // adjust property name to match your entity
-                        LocationId = m.Id,
-                        Department = (string)null  // populate if you have a Department column
+                        LocationId = m.Id
                     });
+
+            // Area/Region resolve to a machine set - narrow in SQL.
+            if (machineIds != null)
+                query = query.Where(x => machineIds.Contains(x.LocationId));
+
+            // Department resolves to an employee set - narrow in SQL.
+            if (employeeCodes != null)
+                query = query.Where(x => x.Emp_No != null && employeeCodes.Contains(x.Emp_No));
 
             // --- Filters ---
             if (filter.DateFrom.HasValue)
@@ -176,20 +296,16 @@ namespace ServiceHub.Areas.HR.Controllers
             if (!string.IsNullOrWhiteSpace(filter.Location))
                 query = query.Where(x => x.Location.Contains(filter.Location));
 
-            if (!string.IsNullOrWhiteSpace(filter.Department))
-                query = query.Where(x => x.Department != null &&
-                                         x.Department.Contains(filter.Department));
-
-            // --- Group by employee + date, compute min/max ---
+            // --- Group by employee + machine + date, compute min/max ---
             var grouped = await query
-                .GroupBy(x => new { x.Emp_No, x.EmpName, x.Date, x.Location, x.Department })
+                .GroupBy(x => new { x.Emp_No, x.EmpName, x.Date, x.Location, x.LocationId })
                 .Select(g => new
                 {
                     g.Key.Emp_No,
                     g.Key.EmpName,
                     g.Key.Date,
                     g.Key.Location,
-                    g.Key.Department,
+                    g.Key.LocationId,
                     CheckIn = g.Min(x => x.SwapTime),
                     CheckOut = g.Max(x => x.SwapTime),
                     PunchCount = g.Count()
@@ -202,6 +318,9 @@ namespace ServiceHub.Areas.HR.Controllers
 
             foreach (var g in grouped)
             {
+                geography.TryGetValue(g.LocationId, out var geo);
+                departments.TryGetValue(g.Emp_No ?? "", out var deptName);
+
                 double? workedHours = null;
                 string hoursLabel = "N/A";
                 bool isLate = false;
@@ -237,7 +356,9 @@ namespace ServiceHub.Areas.HR.Controllers
                 {
                     EmployeeId = g.Emp_No,
                     EmployeeName = g.EmpName,
-                    Department = g.Department ?? "N/A",
+                    Department = deptName ?? "N/A",
+                    Area = geo.Area ?? "N/A",
+                    Region = geo.Region ?? "N/A",
                     Location = g.Location ?? "N/A",
                     Date = g.Date,
                     CheckIn = g.CheckIn,
@@ -272,7 +393,9 @@ namespace ServiceHub.Areas.HR.Controllers
                 DateTo = monthEnd,
                 EmployeeId = filter.EmployeeId,
                 EmployeeName = filter.EmployeeName,
-                Department = filter.Department,
+                DepartmentId = filter.DepartmentId,
+                AreaId = filter.AreaId,
+                RegionId = filter.RegionId,
                 Location = filter.Location,
                 ReportType = "Detail"
             };
@@ -281,7 +404,7 @@ namespace ServiceHub.Areas.HR.Controllers
 
             int workingDaysInMonth = (monthEnd - monthStart).Days + 1;
 
-            var summary = detail.GroupBy(r => new { r.EmployeeId, r.EmployeeName, r.Department, r.Location })
+            var summary = detail.GroupBy(r => new { r.EmployeeId, r.EmployeeName, r.Department, r.Area, r.Region, r.Location })
                 .Select(g =>
                 {
                     double totalWorked = g.Where(r => r.TotalWorkingHours.HasValue).Sum(r => r.TotalWorkingHours!.Value);
@@ -294,6 +417,8 @@ namespace ServiceHub.Areas.HR.Controllers
                         EmployeeId = g.Key.EmployeeId,
                         EmployeeName = g.Key.EmployeeName,
                         Department = g.Key.Department,
+                        Area = g.Key.Area,
+                        Region = g.Key.Region,
                         Location = g.Key.Location,
                         Month = targetMonth,
                         Year = targetYear,
@@ -321,6 +446,12 @@ namespace ServiceHub.Areas.HR.Controllers
             var dateFrom = filter.DateFrom ?? DateTime.Today.AddDays(-30);
             var dateTo = filter.DateTo ?? DateTime.Today;
 
+            var machineIds   = await ResolveMachineIdsAsync(filter);
+            var employeeCodes = await ResolveEmployeeCodesAsync(filter.DepartmentId);
+
+            var geography   = await GetMachineGeographyAsync();
+            var departments = await GetEmployeeDepartmentMapAsync();
+
             // All dates in range 
             var allDates = Enumerable.Range(0, (dateTo.Date - dateFrom.Date).Days + 1).Select(d => dateFrom.Date.AddDays(d)).ToList();
 
@@ -332,19 +463,34 @@ namespace ServiceHub.Areas.HR.Controllers
                         EmpName = s.Emp_Name ?? "",
                         RecordDate = s.Swap_Time.HasValue ? s.Swap_Time.Value.Date : DateTime.MinValue,
                         Location = m.Location,
-                        Department = (string)null
+                        LocationId = m.Id
                     });
+
+            if (machineIds != null)
+                empQuery = empQuery.Where(x => machineIds.Contains(x.LocationId));
+
+            if (employeeCodes != null)
+                empQuery = empQuery.Where(x => x.Emp_No != null && employeeCodes.Contains(x.Emp_No));
 
             if (!string.IsNullOrWhiteSpace(filter.EmployeeId))
                 empQuery = empQuery.Where(x => x.Emp_No.Contains(filter.EmployeeId));
 
+            if (!string.IsNullOrWhiteSpace(filter.EmployeeName))
+                empQuery = empQuery.Where(x => x.EmpName.Contains(filter.EmployeeName));
+
             if (!string.IsNullOrWhiteSpace(filter.Location))
                 empQuery = empQuery.Where(x => x.Location.Contains(filter.Location));
 
-            var allRecords = await empQuery.Where(x => x.RecordDate >= dateFrom.Date && x.RecordDate <= dateTo.Date).Select(x => new { x.Emp_No, x.EmpName, x.RecordDate, x.Location, x.Department }).Distinct().ToListAsync();
+            var allRecords = await empQuery.Where(x => x.RecordDate >= dateFrom.Date && x.RecordDate <= dateTo.Date)
+                .Select(x => new { x.Emp_No, x.EmpName, x.RecordDate, x.Location, x.LocationId })
+                .Distinct().ToListAsync();
 
-            // Distinct employees
-            var employees = allRecords.Select(r => new { r.Emp_No, r.EmpName, r.Location, r.Department }).Distinct().ToList();
+            // Distinct employees (one entry per employee, using the most recent
+            // geography we saw for them so the column is stable across dates)
+            var employees = allRecords
+                .GroupBy(r => r.Emp_No)
+                .Select(g => g.First())
+                .ToList();
 
             // Dates each employee DID punch
             var presentSet = allRecords.Select(r => (r.Emp_No, r.RecordDate)).ToHashSet();
@@ -353,6 +499,9 @@ namespace ServiceHub.Areas.HR.Controllers
 
             foreach (var emp in employees)
             {
+                geography.TryGetValue(emp.LocationId, out var geo);
+                departments.TryGetValue(emp.Emp_No ?? "", out var deptName);
+
                 foreach (var date in allDates)
                 {
                     if (!presentSet.Contains((emp.Emp_No, date)))
@@ -361,7 +510,9 @@ namespace ServiceHub.Areas.HR.Controllers
                         {
                             EmployeeId = emp.Emp_No,
                             EmployeeName = emp.EmpName,
-                            Department = emp.Department ?? "N/A",
+                            Department = deptName ?? "N/A",
+                            Area = geo.Area ?? "N/A",
+                            Region = geo.Region ?? "N/A",
                             Location = emp.Location ?? "N/A",
                             Date = date
                         });
@@ -630,6 +781,9 @@ namespace ServiceHub.Areas.HR.Controllers
             DateTime.TryParseExact(form["dateTo"].FirstOrDefault(),new[] { "dd-MMM-yyyy", "yyyy-MM-dd", "MM/dd/yyyy" },System.Globalization.CultureInfo.InvariantCulture,System.Globalization.DateTimeStyles.None, out var dt);
             int.TryParse(form["month"].FirstOrDefault(), out var mo);
             int.TryParse(form["year"].FirstOrDefault(), out var yr);
+            int.TryParse(form["departmentId"].FirstOrDefault(), out var deptId);
+            int.TryParse(form["areaId"].FirstOrDefault(), out var areaId);
+            int.TryParse(form["regionId"].FirstOrDefault(), out var regionId);
 
             return new AttendanceReportFilter
             {
@@ -637,7 +791,9 @@ namespace ServiceHub.Areas.HR.Controllers
                 DateTo = dt == default ? null : dt,
                 EmployeeId = form["employeeId"].FirstOrDefault(),
                 EmployeeName = form["employeeName"].FirstOrDefault(),
-                Department = form["department"].FirstOrDefault(),
+                DepartmentId = deptId == 0 ? (int?)null : deptId,
+                AreaId = areaId == 0 ? (int?)null : areaId,
+                RegionId = regionId == 0 ? (int?)null : regionId,
                 Location = form["location"].FirstOrDefault(),
                 Month = mo == 0 ? null : mo,
                 Year = yr == 0 ? null : yr,
@@ -645,13 +801,16 @@ namespace ServiceHub.Areas.HR.Controllers
             };
         }
 
-        private AttendanceReportFilter BuildFilterFromQS(string reportType, string dateFrom, string dateTo,string employeeId, string employeeName, string department, string location,string month, string year)
+        private AttendanceReportFilter BuildFilterFromQS(string reportType, string dateFrom, string dateTo,string employeeId, string employeeName, string departmentId, string areaId, string regionId, string location,string month, string year)
         {
        
             DateTime.TryParseExact(dateFrom,new[] { "dd-MMM-yyyy", "yyyy-MM-dd", "MM/dd/yyyy" },System.Globalization.CultureInfo.InvariantCulture,System.Globalization.DateTimeStyles.None, out var df);
             DateTime.TryParseExact(dateTo,new[] { "dd-MMM-yyyy", "yyyy-MM-dd", "MM/dd/yyyy" },System.Globalization.CultureInfo.InvariantCulture,System.Globalization.DateTimeStyles.None, out var dt);
             int.TryParse(month, out var mo);
             int.TryParse(year, out var yr);
+            int.TryParse(departmentId, out var deptIdOut);
+            int.TryParse(areaId, out var areaIdOut);
+            int.TryParse(regionId, out var regionIdOut);
 
             return new AttendanceReportFilter
             {
@@ -660,19 +819,50 @@ namespace ServiceHub.Areas.HR.Controllers
                 DateTo = dt == default ? null : dt,
                 EmployeeId = employeeId,
                 EmployeeName = employeeName,
-                Department = department,
+                DepartmentId = deptIdOut == 0 ? (int?)null : deptIdOut,
+                AreaId = areaIdOut == 0 ? (int?)null : areaIdOut,
+                RegionId = regionIdOut == 0 ? (int?)null : regionIdOut,
                 Location = location,
                 Month = mo == 0 ? (int?)null : mo,
                 Year = yr == 0 ? (int?)null : yr
             };
         }
 
-        private async Task<List<string>> GetDepartmentsAsync()
+        private async Task<List<IdNameItem>> GetDepartmentsAsync()
         {
-            // If you have a Department table/column, query it here.
-            // Returning empty for now — populate when department data is available.
-            return await Task.FromResult(new List<string>());
+            return await _db.Departments.AsNoTracking()
+                .Where(d => d.IsActive)
+                .OrderBy(d => d.Name)
+                .Select(d => new IdNameItem { Id = d.Id, Name = DropdownLabel(d.Code, d.Name) })
+                .ToListAsync();
         }
+
+        private async Task<List<IdNameItem>> GetAreasAsync()
+        {
+            return await _db.Areas.AsNoTracking()
+                .Where(a => a.IsActive)
+                .OrderBy(a => a.Name)
+                .Select(a => new IdNameItem { Id = a.Id, Name = DropdownLabel(a.Code, a.Name) })
+                .ToListAsync();
+        }
+
+        private async Task<List<IdNameItem>> GetRegionsAsync()
+        {
+            return await _db.Regions.AsNoTracking()
+                .Where(r => r.IsActive)
+                .OrderBy(r => r.Name)
+                .Select(r => new IdNameItem { Id = r.Id, Name = DropdownLabel(r.Code, r.Name) })
+                .ToListAsync();
+        }
+
+        /// <summary>
+        /// Many Areas/Regions store the same text in Code and Name, which would
+        /// render "Lahore-2 - Lahore-2". Only join the two when they differ.
+        /// </summary>
+        private static string DropdownLabel(string code, string name) =>
+            string.IsNullOrWhiteSpace(code) || string.Equals(code, name, StringComparison.OrdinalIgnoreCase)
+                ? name
+                : code + " - " + name;
 
         private async Task<List<LocationDropdown>> GetLocationsAsync()
         {

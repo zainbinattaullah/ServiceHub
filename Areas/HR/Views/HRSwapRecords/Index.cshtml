@@ -11,7 +11,7 @@
             <div class="card-body">
                 <div class="row g-3 mb-3 align-items-end">
                     <div class="col-lg-3 col-md-3 col-sm-6">
-                        <label for="ipFilter" class="form-label">IP Address</label>
+                        <label for="ipFilter" class="form-label">Machine (IP:Port)</label>
                         <select id="ipFilter" class="form-select">
                             <option value="">All</option>
                         </select>
@@ -54,7 +54,7 @@
     <script>
         $(document).ready(function () {
             $('#ipFilter').select2({
-                placeholder: "Select IP",
+                placeholder: "Select machine",
                 allowClear: true
             });
             $.ajax({
@@ -63,7 +63,7 @@
                 success: function (data) {
                     var ipFilter = $('#ipFilter');
                     data.forEach(function (ip) {
-                        ipFilter.append($('<option>', { value: ip, text: ip }));
+                        ipFilter.append($('<option>', { value: ip.value, text: ip.text }));
                     });
                 }
             });
@@ -75,7 +75,7 @@
                     url: '/HR/HRSwapRecords/GetAttendanceRecords',
                     type: 'POST',
                     data: function (d) {
-                        d.ipAddress = $('#ipFilter').val();
+                        d.machineId = $('#ipFilter').val();
                         d.startDate = $('#startDate').val();
                         d.endDate = $('#endDate').val();
                     }
@@ -115,7 +115,7 @@
                             var startDate = $('#startDate').val();
                             var endDate = $('#endDate').val();
                             window.location.href = '/HR/HRSwapRecords/ExportAttendanceRecords' +
-                                '?ipAddress=' + encodeURIComponent(ipAddress || '') +
+                                '?machineId=' + encodeURIComponent(ipAddress || '') +
                                 '&startDate=' + encodeURIComponent(startDate || '') +
                                 '&endDate=' + encodeURIComponent(endDate || '');
                         }

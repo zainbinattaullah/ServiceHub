@@ -548,6 +548,9 @@ namespace ServiceHub.Migrations
                         .HasMaxLength(50)
                         .HasColumnType("nvarchar(50)");
 
+                    b.Property<int?>("MachineId")
+                        .HasColumnType("int");
+
                     b.Property<string>("MachineName")
                         .HasMaxLength(200)
                         .HasColumnType("nvarchar(200)");

@@ -17,9 +17,9 @@
                         @Html.Raw("<option value=\"\">All Machines</option>")
                         @foreach (var m in Model.Machines)
                         {
-                            var sel = Model.FilterMachineIP == m.IpAddress ? " selected" : "";
+                            var sel = (Model.FilterMachineId == m.Id || (Model.FilterMachineId == null && Model.FilterMachineIP == m.IpAddress)) ? " selected" : "";
                             var label = $"{m.Name} ({(m.IsActive ? "Active" : "Inactive")})";
-                            @Html.Raw($"<option value=\"{m.IpAddress}\"{sel}>{label}</option>")
+                            @Html.Raw($"<option value=\"{m.Id}\"{sel}>{label}</option>")
                         }
                         @Html.Raw("</select>")
 
@@ -379,7 +379,7 @@
         btn.innerHTML = '<i class="fas fa-spinner fa-spin me-1"></i> Loading...';
 
         fetch('/Home/DashboardData?date=' + date
-              + '&machineIP=' + encodeURIComponent(ip) + '&status=' + st)
+              + '&machineId=' + encodeURIComponent(ip) + '&status=' + st)
             .then(function(r) { return r.json(); })
             .then(function(d) {
                 // Update stat cards

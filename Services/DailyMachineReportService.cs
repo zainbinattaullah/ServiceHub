@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using ServiceHub.Areas.HR.Models;
 using ServiceHub.Data;
 using System.Net;
 using System.Net.Mail;
@@ -87,7 +88,13 @@ namespace ServiceHub.Services
                 .Where(m => m.IsActive)
                 .ToListAsync(ct);
 
-            var machineNameMap = machines.ToDictionary(m => m.IpAddress, m => m.Name);
+            // Keyed by machine Id: several terminals can share one IP (different ports), and
+            // ToDictionary on IpAddress threw "An item with the same key has already been added".
+            var machineById = machines.ToDictionary(m => m.Id);
+            string? NameFor(AttendanceMachineConnectionLog l) =>
+                machineById.TryGetValue(l.MachineId, out var mm) ? mm.Name : null;
+            string EndpointFor(AttendanceMachineConnectionLog l) =>
+                machineById.TryGetValue(l.MachineId, out var mm) ? $"{mm.IpAddress}:{mm.Port}" : l.Machine_IP;
 
             // ── Separate failed/offline vs successful ─────────────────────
             var failedLogs = logs.Where(l =>
@@ -103,8 +110,17 @@ namespace ServiceHub.Services
                 .ToList();
 
             // ── Machines with NO logs today (never connected) ─────────────
-            var loggedIPs = logs.Select(l => l.Machine_IP).Distinct().ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var neverConnected = machines.Where(m => !loggedIPs.Contains(m.IpAddress)).ToList();
+            var loggedMachineIds = logs.Select(l => l.MachineId).ToHashSet();
+            var neverConnected = machines.Where(m => !loggedMachineIds.Contains(m.Id)).ToList();
+
+            _logger.LogInformation(
+                "Daily report data: {Machines} active machine(s), {Logs} connection log(s) today, {Ok} machine(s) connected, {Failed} with failures, {Never} never connected{Shared}",
+                machines.Count, logs.Count,
+                successLogs.Select(l => l.MachineId).Distinct().Count(),
+                failedLogs.Select(l => l.MachineId).Distinct().Count(),
+                neverConnected.Count,
+                machines.GroupBy(m => m.IpAddress).Any(g => g.Count() > 1)
+                    ? " (some machines share an IP — counted per machine)" : "");
 
             // ── Build HTML email ──────────────────────────────────────────
             var sb = new StringBuilder();
@@ -155,11 +171,11 @@ namespace ServiceHub.Services
                 <div class='lbl'>Active Machines</div>
             </div>
             <div class='stat-card success'>
-                <div class='num'>{successLogs.Select(l => l.Machine_IP).Distinct().Count()}</div>
+                <div class='num'>{successLogs.Select(l => l.MachineId).Distinct().Count()}</div>
                 <div class='lbl'>Connected Today</div>
             </div>
             <div class='stat-card danger'>
-                <div class='num'>{failedLogs.Select(l => l.Machine_IP).Distinct().Count()}</div>
+                <div class='num'>{failedLogs.Select(l => l.MachineId).Distinct().Count()}</div>
                 <div class='lbl'>Failed Connections</div>
             </div>
             <div class='stat-card warning'>
@@ -180,7 +196,7 @@ namespace ServiceHub.Services
                     sb.Append($@"<tr>
                         <td>{idx++}</td>
                         <td><strong>{Encode(m.Name)}</strong></td>
-                        <td>{Encode(m.IpAddress)}</td>
+                        <td>{Encode($"{m.IpAddress}:{m.Port}")}</td>
                         <td>{Encode(m.Location ?? "—")}</td>
                         <td>{Encode(m.DeviceModel ?? "—")}</td>
                     </tr>");
@@ -196,11 +212,11 @@ namespace ServiceHub.Services
                 int idx = 1;
                 foreach (var l in failedLogs)
                 {
-                    machineNameMap.TryGetValue(l.Machine_IP, out var name);
+                    var name = NameFor(l);
                     sb.Append($@"<tr>
                         <td>{idx++}</td>
                         <td><strong>{Encode(name ?? "Unknown")}</strong></td>
-                        <td>{Encode(l.Machine_IP)}</td>
+                        <td>{Encode(EndpointFor(l))}</td>
                         <td>{l.Connection_StartTime:dd-MMM-yyyy HH:mm:ss}</td>
                         <td>{(l.Connection_EndTime.HasValue ? l.Connection_EndTime.Value.ToString("dd-MMM-yyyy HH:mm:ss") : "—")}</td>
                         <td><span class='badge badge-danger'>{Encode(l.Status)}</span></td>
@@ -219,11 +235,11 @@ namespace ServiceHub.Services
                 int idx = 1;
                 foreach (var l in successLogs)
                 {
-                    machineNameMap.TryGetValue(l.Machine_IP, out var name);
+                    var name = NameFor(l);
                     sb.Append($@"<tr>
                         <td>{idx++}</td>
                         <td><strong>{Encode(name ?? "Unknown")}</strong></td>
-                        <td>{Encode(l.Machine_IP)}</td>
+                        <td>{Encode(EndpointFor(l))}</td>
                         <td>{l.Connection_StartTime:dd-MMM-yyyy HH:mm:ss}</td>
                         <td>{(l.Connection_EndTime.HasValue ? l.Connection_EndTime.Value.ToString("dd-MMM-yyyy HH:mm:ss") : "—")}</td>
                         <td><span class='badge badge-success'>{Encode(l.Status)}</span></td>
@@ -258,7 +274,7 @@ namespace ServiceHub.Services
 
             // ── Send email ────────────────────────────────────────────────
             var subject = $"Machine Connection Report — {today:dd MMM yyyy} | " +
-                          $"{failedLogs.Select(l => l.Machine_IP).Distinct().Count()} Failed, " +
+                          $"{failedLogs.Select(l => l.MachineId).Distinct().Count()} Failed, " +
                           $"{neverConnected.Count} Offline";
 
             using var client = new SmtpClient(_smtp.Host, _smtp.Port)
@@ -284,7 +300,7 @@ namespace ServiceHub.Services
             await client.SendMailAsync(mail, ct);
             _logger.LogInformation("Daily machine report sent to {Recipients} — {Failed} failed, {Offline} offline",
                 string.Join(", ", _settings.Recipients),
-                failedLogs.Select(l => l.Machine_IP).Distinct().Count(),
+                failedLogs.Select(l => l.MachineId).Distinct().Count(),
                 neverConnected.Count);
         }
 

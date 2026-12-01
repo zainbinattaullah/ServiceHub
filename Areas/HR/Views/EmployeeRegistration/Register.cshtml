@@ -38,9 +38,9 @@
                             @Html.ValidationMessageFor(m => m.EmployeeName, "", new { @class = "text-danger" })
                         </div>
                         <div class="col-md-6">
-                            <label class="form-label">@Html.LabelFor(m => m.MachineIP)</label>
-                            @Html.DropDownListFor(m => m.MachineIP, Model.MachineIPs ?? Enumerable.Empty<SelectListItem>(), "-- Select Machine IP --", new { @class = "form-select", id = "machineIpSelect" })
-                            @Html.ValidationMessageFor(m => m.MachineIP, "", new { @class = "text-danger" })
+                            <label class="form-label">@Html.LabelFor(m => m.MachineId)</label>
+                            @Html.DropDownListFor(m => m.MachineId, Model.MachineIPs ?? Enumerable.Empty<SelectListItem>(), "-- Select Machine --", new { @class = "form-select", id = "machineIpSelect" })
+                            @Html.ValidationMessageFor(m => m.MachineId, "", new { @class = "text-danger" })
                         </div>
                         <div class="col-md-6">
                             <label class="form-label">@Html.LabelFor(m => m.Privilege)</label>

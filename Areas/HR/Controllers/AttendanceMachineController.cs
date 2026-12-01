@@ -135,15 +135,38 @@ namespace ServiceHub.Areas.HR.Controllers
                 if (attendanceMachine.Port < 1 || attendanceMachine.Port > 65535)
                 {
                     ModelState.AddModelError("Port", "Port must be between 1 and 65535.");
+                    await PopulateStoreDropdown(attendanceMachine.StoreId);
+                    return View(attendanceMachine);
+                }
+                if (await EndpointInUseAsync(attendanceMachine.IpAddress, attendanceMachine.Port, excludeId: null))
+                {
+                    _logger.LogWarning("Create machine rejected: {IP}:{Port} is already registered.", attendanceMachine.IpAddress, attendanceMachine.Port);
+                    ModelState.AddModelError("Port", $"Another machine is already registered at {attendanceMachine.IpAddress}:{attendanceMachine.Port}. Machines may share an IP, but each needs its own port.");
+                    await PopulateStoreDropdown(attendanceMachine.StoreId);
                     return View(attendanceMachine);
                 }
                 attendanceMachine.CreatedAt = DateTime.UtcNow;
                 _dbcontext.AttendenceMachines.Add(attendanceMachine);
                 await _dbcontext.SaveChangesAsync();
+                _logger.LogInformation("Machine created: #{Id} '{Name}' {IP}:{Port} by {User}",
+                    attendanceMachine.Id, attendanceMachine.Name, attendanceMachine.IpAddress, attendanceMachine.Port, User.Identity?.Name);
                 return RedirectToAction(nameof(Index));
             }
             await PopulateStoreDropdown(attendanceMachine.StoreId);
             return View(attendanceMachine);
+        }
+
+        /// <summary>
+        /// Several terminals may sit behind one IP (NAT / port forwarding) on different
+        /// ports, but an IP + port pair must belong to exactly one machine — otherwise the
+        /// service cannot tell which terminal a request is for.
+        /// </summary>
+        private async Task<bool> EndpointInUseAsync(string ip, int port, int? excludeId)
+        {
+            if (string.IsNullOrWhiteSpace(ip)) return false;
+            string trimmed = ip.Trim();
+            return await _dbcontext.AttendenceMachines.AnyAsync(m =>
+                m.IpAddress == trimmed && m.Port == port && (excludeId == null || m.Id != excludeId));
         }
         public async Task<IActionResult> Edit(int? id)
         {
@@ -180,11 +203,22 @@ namespace ServiceHub.Areas.HR.Controllers
                     if (attendanceMachine.Port < 1 || attendanceMachine.Port > 65535)
                     {
                         ModelState.AddModelError("Port", "Port must be between 1 and 65535.");
+                        await PopulateStoreDropdown(attendanceMachine.StoreId);
+                        return View(attendanceMachine);
+                    }
+                    if (await EndpointInUseAsync(attendanceMachine.IpAddress, attendanceMachine.Port, excludeId: attendanceMachine.Id))
+                    {
+                        _logger.LogWarning("Edit machine #{Id} rejected: {IP}:{Port} is already registered to another machine.",
+                            attendanceMachine.Id, attendanceMachine.IpAddress, attendanceMachine.Port);
+                        ModelState.AddModelError("Port", $"Another machine is already registered at {attendanceMachine.IpAddress}:{attendanceMachine.Port}. Machines may share an IP, but each needs its own port.");
+                        await PopulateStoreDropdown(attendanceMachine.StoreId);
                         return View(attendanceMachine);
                     }
                     attendanceMachine.LastUpdated = DateTime.UtcNow;
                     _dbcontext.Update(attendanceMachine);
                     await _dbcontext.SaveChangesAsync();
+                    _logger.LogInformation("Machine updated: #{Id} '{Name}' {IP}:{Port} by {User}",
+                        attendanceMachine.Id, attendanceMachine.Name, attendanceMachine.IpAddress, attendanceMachine.Port, User.Identity?.Name);
                 }
                 catch (DbUpdateConcurrencyException)
                 {
@@ -219,19 +253,26 @@ namespace ServiceHub.Areas.HR.Controllers
             var userId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "";
             var userName = User.Identity?.Name ?? "";
             var results = new List<object>();
+            _logger.LogInformation("BulkFormat requested by {User} for {Count} machine(s): {Machines}", userName, request.Machines.Count,
+                string.Join(", ", request.Machines.Select(m => $"#{m.MachineId?.ToString() ?? "-"} {m.MachineIP ?? "-"}")));
             foreach (var item in request.Machines)
             {
-                if (string.IsNullOrWhiteSpace(item.MachineIP))
+                var (machine, lookupError) = await ResolveMachineAsync(item.MachineId, item.MachineIP);
+                if (machine == null)
+                {
+                    _logger.LogWarning("BulkFormat skipped #{Id} {IP}: {Error}", item.MachineId, item.MachineIP, lookupError);
+                    results.Add(new { machineIP = item.MachineIP, machineName = item.MachineIP ?? $"#{item.MachineId}", success = false, message = lookupError });
                     continue;
-                var machine = await _dbcontext.AttendenceMachines
-                    .FirstOrDefaultAsync(m => m.IpAddress == item.MachineIP);
-                string machineName = machine?.Name ?? item.MachineIP;
+                }
+                item.MachineIP = machine.IpAddress;
+                string machineName = machine.Name ?? machine.IpAddress;
                 bool success = false;
                 string message = "";
                 try
                 {
                     var client = _httpClientFactory.CreateClient("EmployeeApi");
-                    var payload = new { MachineIP = item.MachineIP, UserId = userId, UserName = userName };
+                    var payload = new { MachineId = machine.Id, MachineIP = machine.IpAddress, MachinePort = machine.Port, UserId = userId, UserName = userName };
+                    _logger.LogInformation("BulkFormat sending format for #{Id} '{Name}' {IP}:{Port}", machine.Id, machine.Name, machine.IpAddress, machine.Port);
                     HttpResponseMessage response;
                     string responseBody;
                     try
@@ -251,10 +292,12 @@ namespace ServiceHub.Areas.HR.Controllers
                     }
                     catch (Exception httpEx)
                     {
-                        _logger.LogError(httpEx, "HTTP request failed for BulkFormatMachine {IP}", item.MachineIP);
+                        _logger.LogError(httpEx, "HTTP request failed for BulkFormatMachine #{Id} {IP}:{Port}", machine.Id, machine.IpAddress, machine.Port);
                         success = false;
                         message = $"Windows service unreachable: {httpEx.Message}";
                     }
+                    _logger.LogInformation("BulkFormat result for #{Id} {IP}:{Port}: success={Success} message={Message}",
+                        machine.Id, machine.IpAddress, machine.Port, success, message);
                     // Audit log
                     if (machine != null)
                     {
@@ -274,12 +317,12 @@ namespace ServiceHub.Areas.HR.Controllers
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogError(ex, "BulkFormatMachine failed for {IP}", item.MachineIP);
+                    _logger.LogError(ex, "BulkFormatMachine failed for #{Id} {IP}", machine.Id, item.MachineIP);
                     success = false;
                     message = "Internal error.";
                 }
 
-                results.Add(new { machineIP = item.MachineIP, machineName, success, message });
+                results.Add(new { machineIP = $"{machine.IpAddress}:{machine.Port}", machineName, success, message });
             }
             await _dbcontext.SaveChangesAsync();
             return Json(new { results });
@@ -296,21 +339,34 @@ namespace ServiceHub.Areas.HR.Controllers
         [Authorize(Roles = "Admin")]
         public async Task<IActionResult> FormatMachine([FromBody] FormatMachineApiRequest request)
         {
-            if (request == null || string.IsNullOrWhiteSpace(request.MachineIP))
-                return BadRequest(new { success = false, message = "MachineIP is required." });
+            if (request == null || (string.IsNullOrWhiteSpace(request.MachineIP) && !(request.MachineId > 0)))
+                return BadRequest(new { success = false, message = "MachineId (or MachineIP) is required." });
 
             var userId = User.FindFirstValue(ClaimTypes.NameIdentifier) ?? "";
             var userName = User.Identity?.Name ?? "";
+            _logger.LogInformation("FormatMachine requested by {User} for #{Id} {IP}", userName, request.MachineId, request.MachineIP);
+
+            // Format wipes the device, so the target must be identified exactly: by Id, or by
+            // an IP that belongs to only one machine. Several terminals can share one IP.
+            var (machine, lookupError) = await ResolveMachineAsync(request.MachineId, request.MachineIP);
+            if (machine == null)
+            {
+                _logger.LogWarning("FormatMachine refused for #{Id} {IP}: {Error}", request.MachineId, request.MachineIP, lookupError);
+                return BadRequest(new { success = false, message = lookupError });
+            }
 
             try
             {
                 var client = _httpClientFactory.CreateClient("EmployeeApi");
                 var payload = new
                 {
-                    MachineIP = request.MachineIP,
+                    MachineId = machine.Id,
+                    MachineIP = machine.IpAddress,
+                    MachinePort = machine.Port,
                     UserId = userId,
                     UserName = userName
                 };
+                _logger.LogInformation("FormatMachine sending format for #{Id} '{Name}' {IP}:{Port}", machine.Id, machine.Name, machine.IpAddress, machine.Port);
 
                 HttpResponseMessage response;
                 string responseBody = null;
@@ -321,27 +377,22 @@ namespace ServiceHub.Areas.HR.Controllers
                 }
                 catch (Exception httpEx)
                 {
-                    _logger.LogError(httpEx, "HTTP request to Windows service failed for FormatMachine {IP}", request.MachineIP);
+                    _logger.LogError(httpEx, "HTTP request to Windows service failed for FormatMachine #{Id} {IP}:{Port}", machine.Id, machine.IpAddress, machine.Port);
 
                     // Log failure in DB even when service is unreachable
-                    var machine = await _dbcontext.AttendenceMachines
-                        .FirstOrDefaultAsync(m => m.IpAddress == request.MachineIP);
-                    if (machine != null)
+                    _dbcontext.MachineFormatLogs.Add(new MachineFormatLog
                     {
-                        _dbcontext.MachineFormatLogs.Add(new MachineFormatLog
-                        {
-                            MachineId = machine.Id,
-                            MachineIP = request.MachineIP,
-                            MachineName = machine.Name,
-                            Status = "Failed",
-                            ErrorMessage = $"Windows service unreachable: {httpEx.Message}",
-                            RequestedByUserId = userId,
-                            RequestedByUserName = userName,
-                            RequestedAt = DateTime.Now,
-                            ExecutedAt = DateTime.Now
-                        });
-                        await _dbcontext.SaveChangesAsync();
-                    }
+                        MachineId = machine.Id,
+                        MachineIP = machine.IpAddress,
+                        MachineName = machine.Name,
+                        Status = "Failed",
+                        ErrorMessage = $"Windows service unreachable: {httpEx.Message}",
+                        RequestedByUserId = userId,
+                        RequestedByUserName = userName,
+                        RequestedAt = DateTime.Now,
+                        ExecutedAt = DateTime.Now
+                    });
+                    await _dbcontext.SaveChangesAsync();
 
                     return StatusCode(502, new { success = false, message = "Failed to contact Windows service." });
                 }
@@ -360,33 +411,66 @@ namespace ServiceHub.Areas.HR.Controllers
                 }
                 catch { /* keep raw response */ }
 
+                _logger.LogInformation("FormatMachine result for #{Id} {IP}:{Port}: HTTP {Status} success={Success} message={Message}",
+                    machine.Id, machine.IpAddress, machine.Port, (int)response.StatusCode, success, message);
+
                 // Log in ASP.NET Core DB as well (audit trail)
-                var machineDef = await _dbcontext.AttendenceMachines
-                    .FirstOrDefaultAsync(m => m.IpAddress == request.MachineIP);
-                if (machineDef != null)
+                _dbcontext.MachineFormatLogs.Add(new MachineFormatLog
                 {
-                    _dbcontext.MachineFormatLogs.Add(new MachineFormatLog
-                    {
-                        MachineId = machineDef.Id,
-                        MachineIP = request.MachineIP,
-                        MachineName = machineDef.Name,
-                        Status = success ? "Success" : "Failed",
-                        ErrorMessage = success ? null : message,
-                        RequestedByUserId = userId,
-                        RequestedByUserName = userName,
-                        RequestedAt = DateTime.Now,
-                        ExecutedAt = DateTime.Now
-                    });
-                    await _dbcontext.SaveChangesAsync();
-                }
+                    MachineId = machine.Id,
+                    MachineIP = machine.IpAddress,
+                    MachineName = machine.Name,
+                    Status = success ? "Success" : "Failed",
+                    ErrorMessage = success ? null : message,
+                    RequestedByUserId = userId,
+                    RequestedByUserName = userName,
+                    RequestedAt = DateTime.Now,
+                    ExecutedAt = DateTime.Now
+                });
+                await _dbcontext.SaveChangesAsync();
 
                 return Json(new { success, message });
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "FormatMachine failed for {IP}", request.MachineIP);
+                _logger.LogError(ex, "FormatMachine failed for #{Id} {IP}:{Port}", machine.Id, machine.IpAddress, machine.Port);
                 return StatusCode(500, new { success = false, message = "Internal error." });
             }
+        }
+
+        /// <summary>
+        /// Finds the machine a portal request means. MachineId wins; an IP alone is accepted
+        /// only when exactly one active machine uses it.
+        /// </summary>
+        private async Task<(AttendanceMachine? Machine, string Error)> ResolveMachineAsync(int? machineId, string? machineIp)
+        {
+            if (machineId is > 0)
+            {
+                var byId = await _dbcontext.AttendenceMachines.AsNoTracking().FirstOrDefaultAsync(m => m.Id == machineId);
+                if (byId == null)
+                    return (null, $"Machine #{machineId} was not found.");
+                _logger.LogInformation("Resolved machine #{Id} -> '{Name}' {IP}:{Port}", byId.Id, byId.Name, byId.IpAddress, byId.Port);
+                return (byId, "");
+            }
+
+            if (string.IsNullOrWhiteSpace(machineIp))
+                return (null, "MachineId or MachineIP is required.");
+
+            string ip = machineIp.Trim();
+            var matches = await _dbcontext.AttendenceMachines.AsNoTracking()
+                .Where(m => m.IpAddress == ip && m.IsActive)
+                .ToListAsync();
+            if (matches.Count == 1)
+            {
+                _logger.LogInformation("Resolved machine by unique IP {IP} -> #{Id}:{Port}", ip, matches[0].Id, matches[0].Port);
+                return (matches[0], "");
+            }
+            if (matches.Count == 0)
+                return (null, $"No active machine is registered with IP {ip}.");
+
+            _logger.LogWarning("IP {IP} is shared by {Count} machines ({Ports}) — request without MachineId refused.",
+                ip, matches.Count, string.Join(", ", matches.Select(m => $"#{m.Id}:{m.Port}")));
+            return (null, $"IP {ip} is shared by {matches.Count} machines (ports {string.Join(", ", matches.Select(m => m.Port))}). Refresh the page and try again.");
         }
         // ---------------------------------------------------------------
         //  FORMAT LOGS  (Admin only)
@@ -412,7 +496,8 @@ namespace ServiceHub.Areas.HR.Controllers
         }
         public class FormatMachineApiRequest
         {
-            public string MachineIP { get; set; }
+            public int? MachineId { get; set; }
+            public string? MachineIP { get; set; }
         }
        
         [HttpGet]

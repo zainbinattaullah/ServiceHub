@@ -71,7 +71,7 @@ namespace ServiceHub.Areas.HR.Controllers
                     {
                         TotalFingers  = g.Sum(b => b.TotalFingersEnrolled),
                         UniqueFingers = g.SelectMany(b => b.FingerIndexArray).Distinct().Count(),
-                        MachineCount  = g.Select(b => b.MachineIP).Distinct().Count()
+                        MachineCount  = g.Select(b => b.MachineId != null ? "id:" + b.MachineId : "ip:" + b.MachineIP).Distinct().Count() // per terminal, not per IP
                     });
 
                 // ── Step 3: Last attendance per employee ────────────────
@@ -520,7 +520,7 @@ namespace ServiceHub.Areas.HR.Controllers
                 {
                     TotalFingers = g.Sum(b => b.TotalFingersEnrolled),
                     UniqueFingers = g.SelectMany(b => b.FingerIndexArray).Distinct().Count(),
-                    MachineCount = g.Select(b => b.MachineIP).Distinct().Count()
+                    MachineCount = g.Select(b => b.MachineId != null ? "id:" + b.MachineId : "ip:" + b.MachineIP).Distinct().Count() // per terminal, not per IP
                 });
 
             var lastAttendance = await _db.HR_Swap_Record
@@ -639,12 +639,30 @@ namespace ServiceHub.Areas.HR.Controllers
             int uniqueFingers = allFingerIndexes.Count;
 
             // ── Machine lookup ──────────────────────────────────────────
+            // Several terminals can share one IP on different ports, so machines are keyed by
+            // Id. The old ToDictionary(IpAddress) threw on a shared IP and broke this page.
             var machineIPs = enrollments.Select(e => e.MachineIP).Distinct().ToList();
+            var machineIds = enrollments.Where(e => e.MachineId != null).Select(e => e.MachineId!.Value).Distinct().ToList();
             var machines = await _db.AttendenceMachines
                 .AsNoTracking()
-                .Where(m => machineIPs.Contains(m.IpAddress))
+                .Where(m => machineIds.Contains(m.Id) || machineIPs.Contains(m.IpAddress))
                 .ToListAsync();
-            var machineDict = machines.ToDictionary(m => m.IpAddress ?? "", m => m);
+            var machineById = machines.ToDictionary(m => m.Id);
+            // IP -> machine only for IPs that belong to exactly one machine (legacy rows without an Id).
+            var machineByUniqueIp = machines
+                .GroupBy(m => m.IpAddress ?? "")
+                .Where(g => g.Count() == 1)
+                .ToDictionary(g => g.Key, g => g.First());
+
+            AttendanceMachine? FindMachine(int? id, string? ip)
+            {
+                if (id != null && machineById.TryGetValue(id.Value, out var byId)) return byId;
+                if (!string.IsNullOrEmpty(ip) && machineByUniqueIp.TryGetValue(ip, out var byIp)) return byIp;
+                return null;
+            }
+
+            if (machines.GroupBy(m => m.IpAddress).Any(g => g.Count() > 1))
+                _logger.LogInformation("Employee {EmpNo} detail: some of their machines share an IP — matched by machine Id.", empNo);
 
             // ── Branch / Department from Store ─────────────────────────
             var locationCodes = machines.Select(m => m.Location).Distinct().Where(l => l != null).ToList();
@@ -672,11 +690,12 @@ namespace ServiceHub.Areas.HR.Controllers
 
             // ── Assigned machines with biometric detail ─────────────────
             var assignedMachines = new List<MachineEnrollmentDetail>();
-            foreach (var enrl in enrollments.GroupBy(e => e.MachineIP).Select(g => g.First()))
+            foreach (var enrl in enrollments.GroupBy(e => e.MachineId?.ToString() ?? ("ip:" + e.MachineIP)).Select(g => g.First()))
             {
-                if (string.IsNullOrEmpty(enrl.MachineIP)) continue;
-                machineDict.TryGetValue(enrl.MachineIP, out var mach);
-                var bio = bioLogs.FirstOrDefault(b => b.MachineIP == enrl.MachineIP);
+                if (string.IsNullOrEmpty(enrl.MachineIP) && enrl.MachineId == null) continue;
+                var mach = FindMachine(enrl.MachineId, enrl.MachineIP);
+                var bio = bioLogs.FirstOrDefault(b => mach != null && b.MachineId == mach.Id)
+                       ?? bioLogs.FirstOrDefault(b => b.MachineId == null && b.MachineIP == enrl.MachineIP);
                 var fingerNames = bio?.FingerIndexArray
                     .Select(fi => Employee_Biometric_Log.FingerName(fi))
                     .ToList() ?? new List<string>();
@@ -684,7 +703,7 @@ namespace ServiceHub.Areas.HR.Controllers
                 assignedMachines.Add(new MachineEnrollmentDetail
                 {
                     MachineId = mach?.Id ?? 0,
-                    MachineIP = enrl.MachineIP,
+                    MachineIP = mach != null ? $"{mach.IpAddress}:{mach.Port}" : enrl.MachineIP,
                     MachineName = mach?.Name ?? enrl.MachineIP,
                     FingersEnrolled = bio?.TotalFingersEnrolled ?? 0,
                     FingerIndexes = bio?.EnrolledFingerIndexes ?? "—",
@@ -702,16 +721,19 @@ namespace ServiceHub.Areas.HR.Controllers
 
             // ── Last attendance machine name ────────────────────────────
             string? lastMachine = null;
-            if (lastRecord?.Machine_IP != null)
+            if (lastRecord?.Machine_IP != null || lastRecord?.MachineId != null)
             {
-                machineDict.TryGetValue(lastRecord.Machine_IP, out var lm);
+                var lm = FindMachine(lastRecord!.MachineId, lastRecord.Machine_IP)
+                         ?? (lastRecord.MachineId != null
+                             ? await _db.AttendenceMachines.AsNoTracking().FirstOrDefaultAsync(m => m.Id == lastRecord.MachineId)
+                             : null);
                 lastMachine = lm?.Name ?? lastRecord.Machine_IP;
             }
 
             // ── Recent punch rows ───────────────────────────────────────
             var recentRows = recentPunches.Select(p =>
             {
-                machineDict.TryGetValue(p.Machine_IP ?? "", out var pm);
+                var pm = FindMachine(p.MachineId, p.Machine_IP);
                 string dir = p.Shift_In == true ? "In" : p.Shift_Out == true ? "Out" : "–";
                 return new AttendancePunchRow
                 {

@@ -192,7 +192,7 @@
                                         </a>`;
                             if (isAdmin) {
                                 html += `<button class="btn btn-sm btn-gradient-danger btn-format-machine"
-                                            data-ip="${row.ipAddress}" data-name="${row.name}" data-id="${row.id}"
+                                            data-ip="${row.ipAddress}" data-port="${row.port}" data-name="${row.name}" data-id="${row.id}"
                                             title="Format Machine">
                                             <i class="fas fa-trash-alt me-1"></i>Format
                                          </button>`;
@@ -288,7 +288,7 @@
 
             var machines = [];
             $('#attendanceTable tbody .row-check:checked').each(function () {
-                machines.push({ MachineIP: $(this).data('ip') });
+                machines.push({ MachineId: $(this).data('id'), MachineIP: $(this).data('ip') });
             });
 
             $.ajax({
@@ -329,7 +329,7 @@
             _formatIP = $(this).data('ip');
             _formatId = $(this).data('id');
             $('#formatMachineName').text($(this).data('name'));
-            $('#formatMachineIP').text(_formatIP);
+            $('#formatMachineIP').text(_formatIP + ':' + $(this).data('port'));
             new bootstrap.Modal(document.getElementById('formatMachineModal')).show();
         });
 
@@ -341,7 +341,7 @@
                 url: '/HR/AttendanceMachine/FormatMachine',
                 method: 'POST',
                 contentType: 'application/json',
-                data: JSON.stringify({ MachineIP: _formatIP }),
+                data: JSON.stringify({ MachineId: _formatId, MachineIP: _formatIP }),
                 success: function (res) {
                     bootstrap.Modal.getInstance(document.getElementById('formatMachineModal')).hide();
                     alert(res.message);
@@ -507,7 +507,7 @@
                             {
                                 <text>
                             html += `<button class="btn btn-sm btn-gradient-danger btn-format-machine"
-                                        data-ip="${row.ipAddress}" data-name="${row.name}" data-id="${row.id}"
+                                        data-ip="${row.ipAddress}" data-port="${row.port}" data-name="${row.name}" data-id="${row.id}"
                                         title="Format Machine">
                                         <i class="fas fa-trash-alt me-1"></i>Format
                                      </button>`;
@@ -550,7 +550,7 @@
             _formatIP = $(this).data('ip');
             _formatId  = $(this).data('id');
             $('#formatMachineName').text($(this).data('name'));
-            $('#formatMachineIP').text(_formatIP);
+            $('#formatMachineIP').text(_formatIP + ':' + $(this).data('port'));
             new bootstrap.Modal(document.getElementById('formatMachineModal')).show();
         });
 
@@ -562,7 +562,7 @@
                 url: '/HR/AttendanceMachine/FormatMachine',
                 method: 'POST',
                 contentType: 'application/json',
-                data: JSON.stringify({ MachineIP: _formatIP }),
+                data: JSON.stringify({ MachineId: _formatId, MachineIP: _formatIP }),
                 success: function (res) {
                     bootstrap.Modal.getInstance(document.getElementById('formatMachineModal')).hide();
                     alert(res.success ? res.message : res.message);

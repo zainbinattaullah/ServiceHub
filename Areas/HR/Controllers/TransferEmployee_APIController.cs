@@ -40,23 +40,30 @@ namespace ServiceHub.Areas.HR.Controllers
                 // accessed via ZKemKeeper DLL, so transfer source/destination is meaningless.
                 var machines = await _dbcontext.AttendenceMachines
                     .Where(m => m.IsActive && (m.SerialNumber == null || m.SerialNumber == ""))
-                    .Select(m => new { m.IpAddress, m.Port, m.Location, m.Name })
+                    .Select(m => new { m.Id, m.IpAddress, m.Port, m.Location, m.Name })
                     .ToListAsync();
 
+                // Value is the machine Id: several terminals can share one IP on different
+                // ports, so an IP cannot identify a machine. The label shows IP:port so
+                // users can tell the terminals apart.
                 var result = machines.Select(m =>
                 {
-                    string displayName = (!string.IsNullOrWhiteSpace(m.Location) ? m.Location : m.Name) + " - " + m.IpAddress;
+                    string displayName = (!string.IsNullOrWhiteSpace(m.Location) ? m.Location : m.Name) + " - " + m.IpAddress + ":" + m.Port;
                     return new
                     {
-                        Value = m.IpAddress,
-                        Label = displayName
+                        Value = m.Id.ToString(),
+                        Label = displayName,
+                        Ip = m.IpAddress,
+                        Port = m.Port
                     };
                 });
 
+                _logger.LogInformation("GetMachineIPs returned {Count} machine(s).", machines.Count);
                 return Json(result);
             }
             catch (Exception ex)
             {
+                _logger.LogError(ex, "Error getting machine list");
                 return StatusCode(500, "Error getting machine IPs: " + ex.Message);
             }
         }
@@ -81,20 +88,46 @@ namespace ServiceHub.Areas.HR.Controllers
                 {
                     return Unauthorized("User is not authenticated.");
                 }
+                if (transferRequest == null || !(transferRequest.SourceMachineId > 0))
+                {
+                    _logger.LogWarning("Transfer rejected: no SourceMachineId supplied.");
+                    return BadRequest(new { SuccessCount = 0, FailCount = 0, Message = "Please select a source machine." });
+                }
+
+                var source = await _dbcontext.AttendenceMachines.AsNoTracking()
+                    .FirstOrDefaultAsync(m => m.Id == transferRequest.SourceMachineId);
+                if (source == null)
+                {
+                    _logger.LogWarning("Transfer rejected: source machine #{Id} not found.", transferRequest.SourceMachineId);
+                    return BadRequest(new { SuccessCount = 0, FailCount = 0, Message = $"Source machine #{transferRequest.SourceMachineId} not found." });
+                }
+
+                var destIds = (transferRequest.DestinationMachineIds ?? new List<int>())
+                    .Where(id => id > 0 && id != source.Id).Distinct().ToList();
+
+                _logger.LogInformation(
+                    "Transfer requested by {User}: source=#{SourceId} {SourceIP}:{SourcePort} destinations=[{DestIds}] allMachines={AllMachines} employees={EmpCount} allEmployees={AllEmployees}",
+                    User.Identity?.Name, source.Id, source.IpAddress, source.Port, string.Join(",", destIds),
+                    transferRequest.TransferAllMachines, transferRequest.Employees?.Count ?? 0, transferRequest.TransferAllEmployees);
+
                 // Call the service
                 using (var client = new HttpClient())
                 {
                     client.Timeout = TimeSpan.FromMinutes(5);
                     var response = await client.PostAsJsonAsync("http://localhost:5000/api/transfer/", new
                     {
-                        transferRequest.SourceIP,
-                        transferRequest.DestinationIPs,
+                        SourceMachineId = source.Id,
+                        SourceIP = source.IpAddress,
+                        SourcePort = source.Port,
+                        DestinationMachineIds = destIds,
                         transferRequest.Employees,
                         transferRequest.TransferAllEmployees,
                         transferRequest.TransferAllMachines,
                         UserId = userId
                     });
                     var responseContent = await response.Content.ReadAsStringAsync();
+                    _logger.LogInformation("Transfer from #{SourceId} finished: HTTP {Status} {Body}",
+                        source.Id, (int)response.StatusCode, responseContent);
                     if (response.IsSuccessStatusCode)
                     {
                         return Content(responseContent, "application/json");
@@ -152,10 +185,14 @@ namespace ServiceHub.Areas.HR.Controllers
             }
         }        
 
-        // Endpoint to fetch employees for specific IPs
+        // Endpoint to fetch employees for specific machines (by machine Id)
         [HttpPost]
-        public async Task<IActionResult> GetEmployees([FromBody] List<string> machineIPs)
+        public async Task<IActionResult> GetEmployees([FromBody] List<int> machineIds)
         {
+            _logger.LogInformation("GetEmployees requested by {User} for machine Id(s) [{Ids}]",
+                User.Identity?.Name, string.Join(",", machineIds ?? new List<int>()));
+            if (machineIds == null || machineIds.Count == 0)
+                return BadRequest("Please select a machine.");
             try
             {
                 if (!_timeWindowService.IsTransferWindowOpen())
@@ -175,8 +212,9 @@ namespace ServiceHub.Areas.HR.Controllers
                 {
                     //Console.WriteLine($"Fetching employees for IPs: {string.Join(", ", machineIPs)}");
                     // Call the external API
-                    var response = await client.PostAsJsonAsync("http://localhost:5000/api/employees/", machineIPs);
+                    var response = await client.PostAsJsonAsync("http://localhost:5000/api/employees/", new { MachineIds = machineIds });
                     var responseContent = await response.Content.ReadAsStringAsync();
+                    _logger.LogInformation("GetEmployees for [{Ids}]: HTTP {Status}", string.Join(",", machineIds), (int)response.StatusCode);
                     //Console.WriteLine($"Response from Windows Service: {responseContent}");
 
                     if (response.IsSuccessStatusCode)
@@ -209,19 +247,21 @@ namespace ServiceHub.Areas.HR.Controllers
                                     });
                                 }
                             }
+                            _logger.LogInformation("GetEmployees for [{Ids}] returned {Count} employee(s).", string.Join(",", machineIds), employees.Count);
                             return Ok(employees);
                         }
+                        _logger.LogWarning("GetEmployees for [{Ids}]: response had no 'employees' array: {Body}", string.Join(",", machineIds), responseContent);
                         return BadRequest("Invalid response format: 'employees' node missing or incorrect.");
                     }
                     else
                     {
-                        //Console.WriteLine($"Error from Windows Service: {responseContent}");
+                        _logger.LogWarning("GetEmployees for [{Ids}] failed: HTTP {Status} {Body}", string.Join(",", machineIds), (int)response.StatusCode, responseContent);
                         return StatusCode((int)response.StatusCode, $"Failed to fetch employees. Error: {responseContent}");
                     }
                 }
                 catch (Exception ex)
                 {
-                    //Console.WriteLine($"Exception: {ex.Message}");
+                    _logger.LogError(ex, "GetEmployees for [{Ids}] threw", string.Join(",", machineIds));
                     return StatusCode(500, $"Internal server error: {ex.Message}");
                 }
             }
@@ -249,10 +289,26 @@ namespace ServiceHub.Areas.HR.Controllers
                     });
                 }
 
-                if (request == null || string.IsNullOrWhiteSpace(request.SourceIP) || request.Employees == null || request.Employees.Count == 0)
+                if (request == null || !(request.SourceMachineId > 0) || request.Employees == null || request.Employees.Count == 0)
                 {
-                    return BadRequest(new { SuccessCount = 0, FailCount = 0, Message = "SourceIP and at least one employee are required." });
+                    return BadRequest(new { SuccessCount = 0, FailCount = 0, Message = "A source machine and at least one employee are required." });
                 }
+
+                var source = await _dbcontext.AttendenceMachines.AsNoTracking()
+                    .FirstOrDefaultAsync(m => m.Id == request.SourceMachineId);
+                if (source == null)
+                {
+                    _logger.LogWarning("DeleteEmployees rejected: machine #{Id} not found.", request.SourceMachineId);
+                    return BadRequest(new { SuccessCount = 0, FailCount = 0, Message = $"Machine #{request.SourceMachineId} not found." });
+                }
+
+                // Legacy rows without a MachineId can only be matched by IP. When that IP is
+                // shared with other terminals they may belong to a sibling, so leave them.
+                bool ipIsShared = await _dbcontext.AttendenceMachines
+                    .CountAsync(m => m.IpAddress == source.IpAddress) > 1;
+
+                _logger.LogInformation("DeleteEmployees requested by {User}: {Count} employee(s) from #{Id} '{Name}' {IP}:{Port} (ipShared={Shared})",
+                    User.Identity?.Name, request.Employees.Count, source.Id, source.Name, source.IpAddress, source.Port, ipIsShared);
 
                 int successCount = 0;
                 int failCount = 0;
@@ -268,7 +324,9 @@ namespace ServiceHub.Areas.HR.Controllers
                             var response = await client.PostAsJsonAsync("http://localhost:5000/api/employees/delete/", new
                             {
                                 EmployeeCode = emp.EmpNo,
-                                MachineIP = request.SourceIP
+                                MachineId = source.Id,
+                                MachineIP = source.IpAddress,
+                                MachinePort = source.Port
                             });
 
                             if (!response.IsSuccessStatusCode)
@@ -276,8 +334,8 @@ namespace ServiceHub.Areas.HR.Controllers
                                 string body = await response.Content.ReadAsStringAsync();
                                 failCount++;
                                 errors.Add($"{emp.EmpNo}: {body}");
-                                _logger.LogWarning("Delete API returned {Status} for {EmpNo} on {IP}: {Body}",
-                                    (int)response.StatusCode, emp.EmpNo, request.SourceIP, body);
+                                _logger.LogWarning("Delete API returned {Status} for {EmpNo} on #{Id} {IP}:{Port}: {Body}",
+                                    (int)response.StatusCode, emp.EmpNo, source.Id, source.IpAddress, source.Port, body);
                                 continue;
                             }
 
@@ -297,6 +355,8 @@ namespace ServiceHub.Areas.HR.Controllers
                             {
                                 failCount++;
                                 errors.Add($"{emp.EmpNo}: device returned failure");
+                                _logger.LogWarning("Delete of {EmpNo} on #{Id} {IP}:{Port}: device returned failure: {Body}",
+                                    emp.EmpNo, source.Id, source.IpAddress, source.Port, respBody);
                                 continue;
                             }
                         }
@@ -305,32 +365,38 @@ namespace ServiceHub.Areas.HR.Controllers
                         try
                         {
                             var enrollments = await _dbcontext.EmployeeEnrollments
-                                .Where(e => e.EmployeeCode == emp.EmpNo && e.MachineIP == request.SourceIP)
+                                .Where(e => e.EmployeeCode == emp.EmpNo &&
+                                            (e.MachineId == source.Id ||
+                                             (e.MachineId == null && !ipIsShared && e.MachineIP == source.IpAddress)))
                                 .ToListAsync();
                             if (enrollments.Any())
                                 _dbcontext.EmployeeEnrollments.RemoveRange(enrollments);
 
                             var bioLogs = await _dbcontext.Employee_Biometric_Log
-                                .Where(b => b.EmpNo == emp.EmpNo && b.MachineIP == request.SourceIP)
+                                .Where(b => b.EmpNo == emp.EmpNo &&
+                                            (b.MachineId == source.Id ||
+                                             (b.MachineId == null && !ipIsShared && b.MachineIP == source.IpAddress)))
                                 .ToListAsync();
                             if (bioLogs.Any())
                                 _dbcontext.Employee_Biometric_Log.RemoveRange(bioLogs);
 
                             await _dbcontext.SaveChangesAsync();
+                            _logger.LogInformation("DB cleanup for {EmpNo} on #{Id}: removed {Enrollments} enrollment(s), {BioLogs} biometric log(s).",
+                                emp.EmpNo, source.Id, enrollments.Count, bioLogs.Count);
                         }
                         catch (Exception dbEx)
                         {
-                            _logger.LogWarning(dbEx, "DB cleanup failed for {EmpNo} on {IP}", emp.EmpNo, request.SourceIP);
+                            _logger.LogWarning(dbEx, "DB cleanup failed for {EmpNo} on #{Id} {IP}:{Port}", emp.EmpNo, source.Id, source.IpAddress, source.Port);
                         }
 
                         successCount++;
-                        _logger.LogInformation("Deleted employee {EmpNo} from device {IP}", emp.EmpNo, request.SourceIP);
+                        _logger.LogInformation("Deleted employee {EmpNo} from device #{Id} {IP}:{Port}", emp.EmpNo, source.Id, source.IpAddress, source.Port);
                     }
                     catch (Exception ex)
                     {
                         failCount++;
                         errors.Add($"{emp.EmpNo}: {ex.Message}");
-                        _logger.LogError(ex, "Delete failed for {EmpNo} on {IP}", emp.EmpNo, request.SourceIP);
+                        _logger.LogError(ex, "Delete failed for {EmpNo} on #{Id} {IP}:{Port}", emp.EmpNo, source.Id, source.IpAddress, source.Port);
                     }
                 }
 
@@ -353,10 +419,11 @@ namespace ServiceHub.Areas.HR.Controllers
         }
 
         // Model for multiple transfer request
+        // Machines are identified by Id: several terminals can share one IP on different ports.
         public class MultipleTransferRequest
         {
-            public string SourceIP { get; set; }
-            public List<string> DestinationIPs { get; set; }
+            public int? SourceMachineId { get; set; }
+            public List<int>? DestinationMachineIds { get; set; }
             public List<EmployeeTransfer> Employees { get; set; }
             public bool TransferAllEmployees { get; set; }
             public bool TransferAllMachines { get; set; }
@@ -370,7 +437,7 @@ namespace ServiceHub.Areas.HR.Controllers
 
         public class DeleteEmployeesRequest
         {
-            public string SourceIP { get; set; }
+            public int? SourceMachineId { get; set; }
             public List<EmployeeTransfer> Employees { get; set; }
         }
     }

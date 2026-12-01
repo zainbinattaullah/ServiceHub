@@ -16,6 +16,13 @@ namespace ServiceHub.Areas.HR.Models
         [StringLength(250)]
         public string? EmpName { get; set; }
 
+        /// <summary>
+        /// The terminal this log belongs to. Several terminals can share one IP on
+        /// different ports, so MachineIP alone is not enough. NULL on rows written before
+        /// Migrations/AddMachineIdToBiometricLog.sql was applied.
+        /// </summary>
+        public int? MachineId { get; set; }
+
         [StringLength(200)]
         public string? MachineName { get; set; }
 

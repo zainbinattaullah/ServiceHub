@@ -35,9 +35,10 @@ namespace ServiceHub.Areas.HR.Controllers
 
         private IQueryable<SelectListItem> GetMachineSelectListItems()
         {
+            // Value = machine Id: several terminals can share one IP on different ports.
             return _dbContext.AttendenceMachines
                 .Where(m => m.IsActive)
-                .Select(m => new SelectListItem { Value = m.IpAddress, Text = m.Location + " - " + m.IpAddress });
+                .Select(m => new SelectListItem { Value = m.Id.ToString(), Text = m.Location + " - " + m.IpAddress + ":" + m.Port });
         }
 
         private IEnumerable<SelectListItem> GetPrivilegeOptions()
@@ -103,11 +104,30 @@ namespace ServiceHub.Areas.HR.Controllers
 
             try
             {
+                var machine = await _dbContext.AttendenceMachines.AsNoTracking()
+                    .FirstOrDefaultAsync(m => m.Id == model.MachineId && m.IsActive);
+                if (machine == null)
+                {
+                    _logger.LogWarning("Register {EmpCode} rejected — machine #{MachineId} not found or inactive.", model.EmployeeCode, model.MachineId);
+                    ModelState.AddModelError(nameof(model.MachineId), "The selected machine was not found or is inactive.");
+                    model.MachineIPs = await GetMachineSelectListItems().ToListAsync();
+                    model.PrivilegeOptions = GetPrivilegeOptions();
+                    model.Departments = await _dbContext.Departments.Where(d => d.IsActive).OrderBy(d => d.Name)
+                                        .Select(d => new SelectListItem { Value = d.Id.ToString(), Text = $"{d.Code} — {d.Name}" }).ToListAsync();
+                    return View(model);
+                }
+                model.MachineIP = machine.IpAddress;
+
+                _logger.LogInformation("Register {EmpCode} '{EmpName}' on #{MachineId} '{MachineName}' {IP}:{Port} requested by {User}",
+                    model.EmployeeCode, model.EmployeeName, machine.Id, machine.Name, machine.IpAddress, machine.Port, User.Identity?.Name);
+
                 var payload = new
                 {
                     EmployeeCode = model.EmployeeCode,
                     EmployeeName = model.EmployeeName,
-                    MachineIP = model.MachineIP,
+                    MachineId = machine.Id,
+                    MachineIP = machine.IpAddress,
+                    MachinePort = machine.Port,
                     Privilege = MapPrivilegeToInt(model.Privilege)
                 };
 
@@ -117,6 +137,8 @@ namespace ServiceHub.Areas.HR.Controllers
                 {
                     response = await _httpClient.PostAsJsonAsync("api/employees/register/", payload);
                     responseString = await response.Content.ReadAsStringAsync();
+                    _logger.LogInformation("Register {EmpCode} on #{MachineId}: HTTP {Status} {Body}",
+                        model.EmployeeCode, machine.Id, (int)response.StatusCode, responseString);
                 }
                 catch (HttpRequestException httpEx)
                 {
@@ -175,12 +197,13 @@ namespace ServiceHub.Areas.HR.Controllers
                     IsSynced = success,
                     SyncMessage = message,
                     SyncedAt = success ? DateTime.UtcNow : (DateTime?)null,
-                    DepartmentId =model.DepartmentId
+                    DepartmentId =model.DepartmentId,
+                    MachineId = machine.Id
                 };
-                var machine = await _dbContext.AttendenceMachines.FirstOrDefaultAsync(m => m.IpAddress == model.MachineIP);
-                if (machine != null) enrollment.MachineId = machine.Id;
                 _dbContext.EmployeeEnrollments.Add(enrollment);
                 await _dbContext.SaveChangesAsync();
+                _logger.LogInformation("Enrollment record #{Id} saved for {EmpCode} on machine #{MachineId} (synced={Synced}).",
+                    enrollment.Id, model.EmployeeCode, machine.Id, success);
                 if (success)
                 {
                     TempData["SuccessMessage"] = "Employee registered and synced successfully.";

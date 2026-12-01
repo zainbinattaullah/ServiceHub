@@ -230,13 +230,17 @@ namespace ServiceHub.Areas.HR.Controllers
                     "superadmin" => 14,
                     _ => 0   // "User" and anything else → regular user
                 };
+                // MachineId identifies the terminal when several share one IP. Older enrollment
+                // rows may have no MachineId; the service then accepts the IP only if it is unique.
                 var payload = new
                 {
                     EmployeeCode = enroll.EmployeeCode,
                     EmployeeName = enroll.EmployeeName,
+                    MachineId = enroll.MachineId,
                     MachineIP = enroll.MachineIP,
                     Privilege = privilegeLevel
                 };
+                _logger.LogInformation("RetrySend enrollment {Id}: {EmpCode} on #{MachineId} {IP}", id, enroll.EmployeeCode, enroll.MachineId, enroll.MachineIP);
 
                 HttpResponseMessage response;
                 string responseString = null;
@@ -244,6 +248,7 @@ namespace ServiceHub.Areas.HR.Controllers
                 {
                     response = await client.PostAsJsonAsync("api/employees/register/", payload);
                     responseString = await response.Content.ReadAsStringAsync();
+                    _logger.LogInformation("RetrySend enrollment {Id}: HTTP {Status} {Body}", id, (int)response.StatusCode, responseString);
                 }
                 catch (Exception httpEx)
                 {
@@ -344,6 +349,10 @@ namespace ServiceHub.Areas.HR.Controllers
 
             string empNo = enrollment.EmployeeCode;
             string machineIP = enrollment.MachineIP;
+            int? machineId = enrollment.MachineId;
+
+            _logger.LogInformation("Delete enrollment {Id} requested by {User}: {EmpNo} on #{MachineId} {IP}",
+                id, User.Identity?.Name, empNo, machineId, machineIP);
 
             try
             {
@@ -351,14 +360,19 @@ namespace ServiceHub.Areas.HR.Controllers
                 var response = await client.PostAsJsonAsync("api/employees/delete/", new
                 {
                     EmployeeCode = empNo,
+                    MachineId = machineId,
                     MachineIP = machineIP
                 });
 
+                string body = await response.Content.ReadAsStringAsync();
                 if (!response.IsSuccessStatusCode)
                 {
-                    string body = await response.Content.ReadAsStringAsync();
                     _logger.LogWarning("Delete API returned {Status} for enrollment {Id}: {Body}",
                         (int)response.StatusCode, id, body);
+                }
+                else
+                {
+                    _logger.LogInformation("Delete API for enrollment {Id}: HTTP {Status} {Body}", id, (int)response.StatusCode, body);
                 }
             }
             catch (Exception ex)
@@ -369,15 +383,22 @@ namespace ServiceHub.Areas.HR.Controllers
             // Permanently delete DB records
             _dbContext.EmployeeEnrollments.Remove(enrollment);
 
+            // Only this terminal's biometric logs. Legacy rows without MachineId are matched by
+            // IP, but only when no other machine shares that IP (otherwise they may be a sibling's).
+            bool ipIsShared = !string.IsNullOrWhiteSpace(machineIP) &&
+                              await _dbContext.AttendenceMachines.CountAsync(m => m.IpAddress == machineIP) > 1;
             var bioLogs = await _dbContext.Employee_Biometric_Log
-                .Where(b => b.EmpNo == empNo && b.MachineIP == machineIP)
+                .Where(b => b.EmpNo == empNo &&
+                            ((machineId != null && b.MachineId == machineId) ||
+                             (b.MachineId == null && !ipIsShared && b.MachineIP == machineIP)))
                 .ToListAsync();
             if (bioLogs.Any())
                 _dbContext.Employee_Biometric_Log.RemoveRange(bioLogs);
 
             await _dbContext.SaveChangesAsync();
 
-            _logger.LogInformation("Deleted enrollment {Id} — employee {EmpNo} from {MachineIP}", id, empNo, machineIP);
+            _logger.LogInformation("Deleted enrollment {Id} — employee {EmpNo} from #{MachineId} {MachineIP}; removed {BioLogs} biometric log(s) (ipShared={Shared}).",
+                id, empNo, machineId, machineIP, bioLogs.Count, ipIsShared);
 
             return Json(new { success = true, message = $"Employee {empNo} deleted from {machineIP}." });
         }

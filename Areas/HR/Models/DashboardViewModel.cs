@@ -24,6 +24,7 @@ namespace ServiceHub.Areas.HR.Models
         public int FilterYear { get; set; }
         public DateTime FilterDate { get; set; }
         public string? FilterMachineIP { get; set; }
+        public int? FilterMachineId { get; set; }
         public string? FilterStatus { get; set; }   // "all" | "active" | "inactive"
 
         // ── Machine list (for filter dropdown) ───────────────────────────

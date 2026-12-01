@@ -27,13 +27,13 @@ namespace ServiceHub.Controllers
         // ================================================================
         //  GET /Home/Index  (Dashboard — full page load)
         // ================================================================
-        public IActionResult Index(DateTime? date, string? machineIP, string? status)
+        public IActionResult Index(DateTime? date, string? machineIP, string? status, int? machineId)
         {
             ViewData["User_Id"] = _userManager.GetUserId(User);
 
             var d = date ?? DateTime.Today;
 
-            var vm = BuildDashboard(d, machineIP, status);
+            var vm = BuildDashboard(d, machineIP, status, machineId);
             return View(vm);
         }
 
@@ -41,10 +41,10 @@ namespace ServiceHub.Controllers
         //  GET /Home/DashboardData  (AJAX — filter change without reload)
         // ================================================================
         [HttpGet]
-        public IActionResult DashboardData(DateTime? date, string? machineIP, string? status)
+        public IActionResult DashboardData(DateTime? date, string? machineIP, string? status, int? machineId)
         {
             var d = date ?? DateTime.Today;
-            var vm = BuildDashboard(d, machineIP, status);
+            var vm = BuildDashboard(d, machineIP, status, machineId);
             return Json(new
             {
                 successfullyConnected = vm.SuccessfullyConnected,
@@ -102,10 +102,13 @@ namespace ServiceHub.Controllers
 
             var empNos = enrolled.Select(e => e.EmpNo).ToList();
 
-            // Get all machine names for lookup
-            var machines = _db.AttendenceMachines
-                            .AsNoTracking()
+            // Get all machine names for lookup. Keyed by Id: several terminals can share one
+            // IP on different ports. The IP map only holds IPs used by a single machine.
+            var allMachineRows = _db.AttendenceMachines.AsNoTracking().ToList();
+            var machineNameById = allMachineRows.ToDictionary(m => m.Id, m => m.Name ?? m.IpAddress ?? "");
+            var machines = allMachineRows
                             .GroupBy(m => m.IpAddress ?? "")
+                            .Where(g => g.Count() == 1)
                             .ToDictionary(
                                 g => g.Key,
                                 g => g.Select(m => m.Name ?? m.IpAddress ?? "").First()
@@ -121,9 +124,13 @@ namespace ServiceHub.Controllers
             var result = enrolled.Select(e => {
                 var hasSwap = latestSwaps.TryGetValue(e.EmpNo ?? "", out var s);
                 string lastMachine = "—";
-                if (hasSwap && s!.Machine_IP != null)
+                if (hasSwap && s!.MachineId != null && machineNameById.TryGetValue(s.MachineId.Value, out var byId))
                 {
-                    machines.TryGetValue(s.Machine_IP, out lastMachine);
+                    lastMachine = byId;
+                }
+                else if (hasSwap && s!.Machine_IP != null)
+                {
+                    if (!machines.TryGetValue(s.Machine_IP, out lastMachine)) lastMachine = s.Machine_IP;
                 }
 
                 return new {
@@ -144,7 +151,7 @@ namespace ServiceHub.Controllers
         // ================================================================
         //  Private: build dashboard view-model with filters
         // ================================================================
-        private DashboardViewModel BuildDashboard(DateTime date, string? machineIP, string? status)
+        private DashboardViewModel BuildDashboard(DateTime date, string? machineIP, string? status, int? machineId = null)
         {
             var targetDay = date.Date;
             var nextDay   = targetDay.AddDays(1);
@@ -163,15 +170,23 @@ namespace ServiceHub.Controllers
             else if (status == "inactive")
                 filteredMachines = filteredMachines.Where(m => !m.IsActive);
 
-            var filteredIPs = !string.IsNullOrEmpty(machineIP) ? new string[] { machineIP } : filteredMachines.Select(m => m.IpAddress).ToArray();
+            // Filter by machine Id when given (several terminals can share one IP). The
+            // machineIP parameter is kept for old links and covers every terminal on that IP.
+            int[] filteredIds = machineId is > 0
+                ? new[] { machineId.Value }
+                : !string.IsNullOrEmpty(machineIP)
+                    ? allMachines.Where(m => m.IpAddress == machineIP).Select(m => m.Id).ToArray()
+                    : filteredMachines.Select(m => m.Id).ToArray();
+            var filteredIPs = allMachines.Where(m => filteredIds.Contains(m.Id)).Select(m => m.IpAddress).Distinct().ToArray();
+            _logger.LogInformation("Dashboard {Date:yyyy-MM-dd}: machineId={MachineId} machineIP={IP} status={Status} -> {Count} machine(s)",
+                date, machineId, machineIP, status, filteredIds.Length);
 
 
             // ── Connection logs (selected day) ──────────────────────────
             var connLogsQuery = _db.AttendenceMachineConnectionLogs.AsNoTracking()
                 .Where(l => l.Connection_StartTime >= targetDay && 
                             l.Connection_StartTime < nextDay && 
-                            l.Machine_IP != null && 
-                            filteredIPs.Contains(l.Machine_IP));
+                            filteredIds.Contains(l.MachineId));
 
             int successCount = connLogsQuery.Count(l => l.Status == "Success");
             int failCount = connLogsQuery.Count(l => l.Status == "Failed");
@@ -180,8 +195,8 @@ namespace ServiceHub.Controllers
             var swapQuery = _db.HR_Swap_Record.AsNoTracking().Where(r => r.Swap_Time.HasValue &&
                    r.Swap_Time.Value >= targetDay &&
                    r.Swap_Time.Value < nextDay &&
-                   r.Machine_IP != null &&
-                   filteredIPs.Contains(r.Machine_IP));
+                   ((r.MachineId != null && filteredIds.Contains(r.MachineId.Value)) ||
+                    (r.MachineId == null && r.Machine_IP != null && filteredIPs.Contains(r.Machine_IP))));
 
             int totalFetched = swapQuery.Count();
 
@@ -215,15 +230,27 @@ namespace ServiceHub.Controllers
             }
 
             // ── Per-machine breakdown (donut chart) ──────────────────────
-            var machDict = allMachines.GroupBy(m => m.IpAddress ?? "").ToDictionary(g => g.Key, g => g.First().Name ?? "");
+            // Grouped per terminal (MachineId), not per IP, so terminals sharing an IP get
+            // their own slice. Labels include the port when an IP is shared.
+            var sharedIps = allMachines.GroupBy(m => m.IpAddress ?? "").Where(g => g.Count() > 1).Select(g => g.Key).ToHashSet();
+            var machById = allMachines.ToDictionary(m => m.Id);
+            string LabelFor(int? id, string? ip)
+            {
+                if (id != null && machById.TryGetValue(id.Value, out var mm))
+                {
+                    var nm = string.IsNullOrWhiteSpace(mm.Name) ? (mm.IpAddress ?? "") : mm.Name;
+                    return sharedIps.Contains(mm.IpAddress ?? "") ? $"{nm} ({mm.IpAddress}:{mm.Port})" : nm;
+                }
+                return ip ?? "";
+            }
             var machBreak = swapQuery
-                            .GroupBy(r => r.Machine_IP!)
-                            .Select(g => new { IP = g.Key, Count = g.Count() })
+                            .GroupBy(r => new { r.MachineId, r.Machine_IP })
+                            .Select(g => new { g.Key.MachineId, IP = g.Key.Machine_IP, Count = g.Count() })
                             .OrderByDescending(g => g.Count)
                             .Take(10)
                             .ToList();
 
-            var mNames  = machBreak.Select(x => machDict.TryGetValue(x.IP, out var n) ? n : x.IP).ToList();
+            var mNames  = machBreak.Select(x => LabelFor(x.MachineId, x.IP)).ToList();
             var mCounts = machBreak.Select(x => x.Count).ToList();
 
             // ── Recent activity (last 20 punches) ────────────────────────         
@@ -232,14 +259,14 @@ namespace ServiceHub.Controllers
                          .Where(r => r.Swap_Time.HasValue &&
                                      r.Swap_Time.Value >= targetDay &&
                                      r.Swap_Time.Value < nextDay &&
-                                     r.Machine_IP != null &&
-                                     filteredIPs.Contains(r.Machine_IP))
+                                     ((r.MachineId != null && filteredIds.Contains(r.MachineId.Value)) ||
+                                      (r.MachineId == null && r.Machine_IP != null && filteredIPs.Contains(r.Machine_IP))))
                          .OrderByDescending(r => r.PK_line_id)
                          .Take(20)
                          .ToList()
                          .Select(r =>
                          {
-                             machDict.TryGetValue(r.Machine_IP ?? "", out var mName);
+                             var mName = LabelFor(r.MachineId, r.Machine_IP);
                              return new RecentActivityRow
                              {
                                  EmpNo = r.Emp_No ?? "",
@@ -267,6 +294,7 @@ namespace ServiceHub.Controllers
                 FilterMonth           = targetDay.Month,
                 FilterYear            = targetDay.Year,
                 FilterMachineIP       = machineIP,
+                FilterMachineId       = machineId,
                 FilterStatus          = status ?? "all",
                 Machines              = machineFilter,
                 RecentActivity        = recent

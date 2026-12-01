@@ -109,31 +109,35 @@
 
             checkTransferWindow();
 
-            $.get("/HR/TransferEmployee_API/GetMachineIPs", function (ips) {
-                ips.forEach(ip => {
-                    $("#machineSelect").append(`<option value="${ip.value}">${ip.label}</option>`);
+            // Option value = machine Id (several terminals can share one IP on different ports).
+            $.get("/HR/TransferEmployee_API/GetMachineIPs", function (machines) {
+                machines.forEach(m => {
+                    const opt = $("<option>", { value: m.value, text: m.label });
+                    opt.attr("data-ip", m.ip);
+                    opt.attr("data-port", m.port);
+                    $("#machineSelect").append(opt);
                 });
             });
 
             $("#machineSelect").on("change", function () {
-                const selectedIP = $(this).val();
-                if (selectedIP) {
-                    $.get(`/HR/PasswordChange/GetMachinePort?ip=${selectedIP}`, function (port) {
-                        $("#port").val(port);
-                    });
+                const selected = $(this).find("option:selected");
+                if ($(this).val()) {
+                    $("#port").val(selected.data("port"));
                 } else {
                     $("#port").val("");
                 }
             });
 
             $("#changePasswordBtn").click(function () {
-                const ip = $("#machineSelect").val().trim();
+                const machineId = parseInt($("#machineSelect").val(), 10);
+                const selected = $("#machineSelect option:selected");
+                const ip = (selected.data("ip") || "").toString();
                 const port = parseInt($("#port").val());
                 const userId = $("#userId").val();
                 const oldPassword = $("#oldPassword").val().trim();
                 const newPassword = $("#newPassword").val().trim();
 
-                if (!ip || !userId || !oldPassword || !newPassword) {
+                if (!machineId || !userId || !oldPassword || !newPassword) {
                     alert("All fields are required.");
                     return;
                 }
@@ -142,7 +146,7 @@
                     url: "/HR/PasswordChange/ChangePassword",
                     method: "POST",
                     contentType: "application/json",
-                    data: JSON.stringify({ ip, port, userId, oldPassword, newPassword }),
+                    data: JSON.stringify({ machineId, ip, port, userId, oldPassword, newPassword }),
                     success: function (res) {
                         alert(res.message || "Password changed.");
                         location.reload();

@@ -5,6 +5,8 @@
         public string EmployeeId { get; set; }
         public string EmployeeName { get; set; }
         public string Department { get; set; }
+        public string Area { get; set; }
+        public string Region { get; set; }
         public string Location { get; set; }
         public int? LocationId { get; set; }
 
